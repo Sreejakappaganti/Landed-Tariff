@@ -5,9 +5,24 @@ import os
 import re
 from openpyxl import load_workbook
 
+def format_with_page(value, page_number):
+    """
+    Format a value with its source page number.
+    Returns string in format: 'value (p.g:123)' or just 'NA' if no value.
+    """
+    if value is None:
+        return "NA"
+    if page_number:
+        return f"{value} (p.g:{page_number})"
+    return str(value)
+
 # Constants
 EXCEL_PATH = r'c:\Users\sreej\OneDrive\Desktop\Landed tariff\project\Tripura.xlsx'
 EXTRACTION_DIR = r'c:\Users\sreej\OneDrive\Desktop\Landed tariff\project\Extraction\Tripura'
+# Dynamic Year Configuration
+TARGET_YEARS = ["2025-26", "2025", "25-26", "fy 2025-26", "fy 25-26"]
+EXCLUDE_YEARS = ["2023-24", "2024-25", "2022-23", "2021-22", "fy 23-24", "fy 24-25"]
+
 KEYWORDS = ["Intra-State Transmission System Loss", "STU Loss", "STU Transmission Loss", "Transmission Loss"]
 DISCOM_COL_NAME = "DISCOM"
 INSTS_LOSS_COL_NAME = "InSTS Loss"
@@ -35,12 +50,13 @@ BULK_REBATE_KEYS = ["Bulk Consumption Rebate", "Bulk Supply Rebate", "Bulk Rebat
 def find_loss_value(discom_name=None):
     """
     Search JSONL files for transmission loss values.
-    Returns the value for FY 2025-26 if found, else None.
+    Returns tuple (value, page_number) for FY 2025-26 if found, else (None, None).
     """
     if not os.path.exists(EXTRACTION_DIR):
-        return None
+        return (None, None)
 
     best_val = None
+    best_page = None
     
     # We'll look for these keywords, allowing for spaces like "In tra"
     regex_keywords = [
@@ -58,6 +74,7 @@ def find_loss_value(discom_name=None):
                         data = json.loads(line)
                         rows = data.get("rows", [])
                         table_heading = data.get("table_heading", "")
+                        page_number = data.get("page_number")
                         
                         match_table = any(re.search(kw, table_heading, re.IGNORECASE) for kw in regex_keywords)
                         
@@ -68,9 +85,9 @@ def find_loss_value(discom_name=None):
                                 # Found a potential row. Now find FY 2025-26.
                                 val_2025_26 = None
                                 
-                                # Try to find column for 2025-26
+                                # Try to find column for current year
                                 for key, val in row.items():
-                                    if "2025-26" in str(key):
+                                    if any(yr in str(key) for yr in TARGET_YEARS):
                                         val_2025_26 = val
                                         break
                                 
@@ -78,7 +95,7 @@ def find_loss_value(discom_name=None):
                                 if not val_2025_26:
                                     headers = data.get("headers", [])
                                     for idx, h in enumerate(headers):
-                                        if "2025-26" in str(h):
+                                        if any(yr in str(h) for yr in TARGET_YEARS):
                                             # Found the column index. Now get the value from the row.
                                             # Usually the row keys match headers or are "Column_X"
                                             val_2025_26 = row.get(h)
@@ -93,27 +110,30 @@ def find_loss_value(discom_name=None):
                                     val_str = str(val_2025_26).strip()
                                     # We prefer values with % or small decimals
                                     if "%" in val_str:
-                                        return val_str # Found a % value, return immediately
+                                        return (val_str, page_number) # Found a % value, return immediately
                                     
                                     # If it's a small number (like 2.5), it might be the % value without the symbol
                                     try:
                                         num_val = float(val_str.replace("%", ""))
                                         if 0 < num_val < 10: # Transmission losses are usually < 10%
                                             best_val = val_str
+                                            best_page = page_number
                                     except:
                                         pass
                     except:
                         continue
-    return best_val
+    return (best_val, best_page)
+
 
 def find_wheeling_losses():
     """
     Search JSONL for wheeling losses for different voltage levels.
+    Returns a dict mapping voltage string to tuple (value, page_number).
     """
     if not os.path.exists(EXTRACTION_DIR):
         return {}
 
-    losses = {v: None for v in VOLTAGES}
+    losses = {v: (None, None) for v in VOLTAGES}
     
     # Priority 1: Table 109 specifically defines 'Wheeling Loss'
     # Priority 2: CSS table (Table 111) defines 'WL'
@@ -126,6 +146,7 @@ def find_wheeling_losses():
                         data = json.loads(line)
                         rows = data.get("rows", [])
                         table_heading = str(data.get("table_heading", "")).lower()
+                        page_number = data.get("page_number")
                         
                         # Check labels in target tables
                         is_loss_table = "computation of system loss" in table_heading or "cross subsidy surcharge" in table_heading
@@ -140,7 +161,7 @@ def find_wheeling_losses():
                                 # Try to find column for 2025-26 or a generic "Loss (%)"
                                 for key, val in row.items():
                                     k_str = str(key).lower()
-                                    if "2025-26" in k_str or "loss" in k_str or "wl" == k_str or "column_2" == k_str:
+                                    if any(yr in k_str for yr in TARGET_YEARS) or "loss" in k_str or "wl" == k_str or "column_2" == k_str:
                                         if val and any(c.isdigit() for c in str(val)):
                                             val_2025_26 = str(val).strip()
                                             
@@ -149,7 +170,7 @@ def find_wheeling_losses():
                                                 # As per user request, if separate values are not available,
                                                 # fill the same value for all four columns.
                                                 for v in VOLTAGES:
-                                                    losses[v] = val_2025_26
+                                                    losses[v] = (val_2025_26, page_number)
                                                 break
                     except:
                         continue
@@ -158,10 +179,10 @@ def find_wheeling_losses():
 def find_insts_charges():
     """
     Search JSONL for Intra-State Transmission Charges (InSTS Charges).
-    Returns value in INR/kWh.
+    Returns tuple (value, page_number) in INR/kWh.
     """
     if not os.path.exists(EXTRACTION_DIR):
-        return None
+        return (None, None)
 
     # Target: Table approved by Commission with Paisa/kWh or Rs./kWh
     for filename in os.listdir(EXTRACTION_DIR):
@@ -171,6 +192,7 @@ def find_insts_charges():
                     try:
                         data = json.loads(line)
                         rows = data.get("rows", [])
+                        page_number = data.get("page_number")
                         
                         for row in rows:
                             row_text = " ".join([str(v) for v in row.values() if v is not None]).lower()
@@ -182,7 +204,7 @@ def find_insts_charges():
                                 # Try to find column for 2025-26
                                 # Based on exploration, it's often in Column_16 or under "FY 2025-26"
                                 for key, val in row.items():
-                                    if "2025-26" in str(key) or "column_16" in str(key).lower():
+                                    if any(yr in str(key) for yr in TARGET_YEARS) or "column_16" in str(key).lower():
                                         if val and any(c.isdigit() for c in str(val)):
                                             val_2025_26 = str(val).strip()
                                             break
@@ -195,24 +217,24 @@ def find_insts_charges():
                                         num_val = float(val_2025_26.replace(",", ""))
                                         
                                         if is_paisa:
-                                            return round(num_val / 100, 4)
+                                            return (round(num_val / 100, 4), page_number)
                                         else:
-                                            return num_val
+                                            return (num_val, page_number)
                                     except:
                                         pass
                     except:
                         continue
-    return None
+    return (None, None)
 
 def find_wheeling_charges():
     """
     Search JSONL for wheeling charges for different voltage levels.
-    Returns a dict mapping voltage string to value in INR/kWh.
+    Returns a dict mapping voltage string to tuple (value, page_number) in INR/kWh.
     """
     if not os.path.exists(EXTRACTION_DIR):
         return {}
 
-    charges = {v: None for v in VOLTAGES}
+    charges = {v: (None, None) for v in VOLTAGES}
     
     # Priority: Table 106 specifically defines 'Wheeling Charges'
     for filename in os.listdir(EXTRACTION_DIR):
@@ -222,6 +244,7 @@ def find_wheeling_charges():
                     try:
                         data = json.loads(line)
                         rows = data.get("rows", [])
+                        page_number = data.get("page_number")
                         
                         for row in rows:
                             row_text = " ".join([str(v) for v in row.values() if v is not None]).lower()
@@ -232,7 +255,7 @@ def find_wheeling_charges():
                                 
                                 # Try to find column for 2025-26 or a generic column like Column_4 (based on exploration)
                                 for key, val in row.items():
-                                    if "2025-26" in str(key) or "column_4" == str(key).lower():
+                                    if any(yr in str(key) for yr in TARGET_YEARS) or "column_4" == str(key).lower():
                                         if val and any(c.isdigit() for c in str(val)):
                                             val_2025_26 = str(val).strip()
                                             break
@@ -242,7 +265,7 @@ def find_wheeling_charges():
                                         num_val = float(val_2025_26.replace(",", ""))
                                         # As per request, if separate voltage wise values aren't available, fill all with same
                                         for v in VOLTAGES:
-                                            charges[v] = num_val
+                                            charges[v] = (num_val, page_number)
                                         return charges # Found approved wheeling charge, return immediate
                                     except:
                                         pass
@@ -254,12 +277,12 @@ def find_css_values():
     """
     Search JSONL for Cross Subsidy Surcharge (CSS) values.
     Targets HT-1 Industry voltage wise.
-    Returns a dict mapping voltage string to value in INR/kWh.
+    Returns a dict mapping voltage string to tuple (value, page_number) in INR/kWh.
     """
     if not os.path.exists(EXTRACTION_DIR):
         return {}
 
-    css_values = {v: None for v in CSS_VOLTAGES}
+    css_values = {v: (None, None) for v in CSS_VOLTAGES}
     
     # Priority: Table 111 - Cross Subsidy Surcharge
     # We look for "INDUSTRIAL" and the highest H.P. category "Above 100 H.P."
@@ -271,6 +294,7 @@ def find_css_values():
                         data = json.loads(line)
                         rows = data.get("rows", [])
                         table_heading = str(data.get("table_heading", "")).lower()
+                        page_number = data.get("page_number")
                         
                         if "cross subsidy surcharge" in table_heading:
                             current_category = ""
@@ -302,7 +326,7 @@ def find_css_values():
                                             num_val = float(val.replace(",", ""))
                                             # Apply to all voltage levels if no specific breakdown
                                             for v in CSS_VOLTAGES:
-                                                css_values[v] = num_val
+                                                css_values[v] = (num_val, page_number)
                                             return css_values
                                         except:
                                             pass
@@ -313,10 +337,10 @@ def find_css_values():
 def find_additional_surcharge():
     """
     Search JSONL for Additional Surcharge values.
-    Returns value in INR/kWh.
+    Returns tuple (value, page_number) in INR/kWh.
     """
     if not os.path.exists(EXTRACTION_DIR):
-        return None
+        return (None, None)
 
     # Common terms for Additional Surcharge
     regex_as = r"Additional\s*Surcharge|AS\s*Charges"
@@ -329,6 +353,7 @@ def find_additional_surcharge():
                         data = json.loads(line)
                         rows = data.get("rows", [])
                         table_heading = str(data.get("table_heading", "")).lower()
+                        page_number = data.get("page_number")
                         
                         # Match in heading or rows
                         match_table = re.search(regex_as, table_heading, re.IGNORECASE)
@@ -338,26 +363,26 @@ def find_additional_surcharge():
                             if re.search(regex_as, row_text, re.IGNORECASE) or match_table:
                                 # Try to find numerical value for FY 2025-26 or a generic value column
                                 for key, val in row.items():
-                                    if "2025-26" in str(key) or "column" in str(key).lower():
+                                    if any(yr in str(key) for yr in TARGET_YEARS) or "column" in str(key).lower():
                                         if val and any(c.isdigit() for c in str(val)):
                                             try:
                                                 num_val = float(str(val).replace(",", ""))
-                                                return num_val
+                                                return (num_val, page_number)
                                             except:
                                                 pass
                     except:
                         continue
-    return None
+    return (None, None)
 
 def find_fixed_charges():
     """
     Search JSONL for Fixed Charge values for HT-1 Industry voltage-wise.
-    Returns a dict mapping voltage string to value in INR/kVA/month.
+    Returns a dict mapping voltage string to tuple (value, page_number) in INR/kVA/month.
     """
     if not os.path.exists(EXTRACTION_DIR):
         return {}
 
-    fixed_charges = {v: None for v in FIXED_CHARGE_VOLTAGES}
+    fixed_charges = {v: (None, None) for v in FIXED_CHARGE_VOLTAGES}
     
     # Industrial tariff is typically in pages 150-158 based on exploration
     # Looking for "Above 100 HP" category which represents HT-1 Industry
@@ -369,6 +394,7 @@ def find_fixed_charges():
                         data = json.loads(line)
                         rows = data.get("rows", [])
                         table_heading = str(data.get("table_heading", "")).lower()
+                        page_number = data.get("page_number")
                         
                         # Look for Industrial tariff tables
                         if "tariff" in table_heading:
@@ -392,7 +418,7 @@ def find_fixed_charges():
                                                         num_val = float(match.group(1))
                                                         # Apply to all voltage levels as single value found
                                                         for v in FIXED_CHARGE_VOLTAGES:
-                                                            fixed_charges[v] = num_val
+                                                            fixed_charges[v] = (num_val, page_number)
                                                         return fixed_charges
                                                 except:
                                                     pass
@@ -403,12 +429,12 @@ def find_fixed_charges():
 def find_energy_charges():
     """
     Search JSONL for Energy Charge values for HT-1 Industry voltage-wise.
-    Returns a dict mapping voltage string to value in INR/kWh.
+    Returns a dict mapping voltage string to tuple (value, page_number) in INR/kWh.
     """
     if not os.path.exists(EXTRACTION_DIR):
         return {}
 
-    energy_charges = {v: None for v in ENERGY_CHARGE_VOLTAGES}
+    energy_charges = {v: (None, None) for v in ENERGY_CHARGE_VOLTAGES}
     
     # Industrial tariff is on page 153
     # Looking for "Above 100 HP" category which represents HT-1 Industry
@@ -420,6 +446,7 @@ def find_energy_charges():
                         data = json.loads(line)
                         rows = data.get("rows", [])
                         table_heading = str(data.get("table_heading", "")).lower()
+                        page_number = data.get("page_number")
                         
                         # Look for Industrial tariff tables
                         if "tariff" in table_heading:
@@ -439,7 +466,7 @@ def find_energy_charges():
                                                     num_val = float(val_str.replace(",", ""))
                                                     # Apply to all voltage levels as single value found
                                                     for v in ENERGY_CHARGE_VOLTAGES:
-                                                        energy_charges[v] = num_val
+                                                        energy_charges[v] = (num_val, page_number)
                                                     return energy_charges
                                                 except:
                                                     pass
@@ -450,10 +477,10 @@ def find_energy_charges():
 def find_fuel_surcharge():
     """
     Search JSONL for Fuel Surcharge values.
-    Returns value in INR/kWh.
+    Returns tuple (value, page_number) in INR/kWh.
     """
     if not os.path.exists(EXTRACTION_DIR):
-        return None
+        return (None, None)
 
     # We'll look for keywords in table headings and rows
     for filename in os.listdir(EXTRACTION_DIR):
@@ -464,6 +491,7 @@ def find_fuel_surcharge():
                         data = json.loads(line)
                         rows = data.get("rows", [])
                         table_heading = str(data.get("table_heading", "")).lower()
+                        page_number = data.get("page_number")
                         
                         # Match in heading
                         match_table = any(kw.lower() in table_heading for kw in FUEL_SURCHARGE_KEYS)
@@ -484,22 +512,22 @@ def find_fuel_surcharge():
                                                     num_val = float(match.group(1))
                                                     # Most surcharges are small (< 5 INR/kWh)
                                                     if 0 < num_val < 5:
-                                                        return num_val
+                                                        return (num_val, page_number)
                                             except:
                                                 pass
                     except:
                         continue
-    return None
+    return (None, None)
 
 def find_tod_charges():
     """
     Search JSONL for TOD Charge values.
-    Returns a dict mapping voltage string to value in INR/kWh.
+    Returns a dict mapping voltage string to tuple (value, page_number) in INR/kWh.
     """
     if not os.path.exists(EXTRACTION_DIR):
         return {}
 
-    tod_charges = {v: None for v in TOD_CHARGE_VOLTAGES}
+    tod_charges = {v: (None, None) for v in TOD_CHARGE_VOLTAGES}
     
     # We'll look for keywords in table headings and rows
     for filename in os.listdir(EXTRACTION_DIR):
@@ -510,6 +538,7 @@ def find_tod_charges():
                         data = json.loads(line)
                         rows = data.get("rows", [])
                         table_heading = str(data.get("table_heading", "")).lower()
+                        page_number = data.get("page_number")
                         
                         # Look for TOD related tables or entries
                         match_table = any(kw.lower() in table_heading for kw in TOD_CHARGE_KEYS)
@@ -529,7 +558,7 @@ def find_tod_charges():
                                                     # Most TOD surcharges are small
                                                     if 0 < num_val < 5:
                                                         for v in TOD_CHARGE_VOLTAGES:
-                                                            tod_charges[v] = num_val
+                                                            tod_charges[v] = (num_val, page_number)
                                                         return tod_charges
                                             except:
                                                 pass
@@ -540,51 +569,50 @@ def find_tod_charges():
 def find_pf_rebate():
     """
     Search JSONL for Power Factor Adjustment Rebate.
-    Returns the value if found, else None.
+    Returns tuple (value, page_number) if found, else (None, None).
     """
     # Based on search, no power factor rebate value was found in the JSONL.
-    # Returning None will cause "NA" to be populated.
-    return None
+    return (None, None)
 
 def find_load_factor_incentive():
     """
     Search JSONL for Load Factor Incentive.
-    Returns the value if found, else None.
+    Returns tuple (value, page_number) if found, else (None, None).
     """
     # Based on search, no Load Factor Incentive value was found in the JSONL.
-    return None
+    return (None, None)
 
 def find_grid_support_charges():
     """
     Search JSONL for Grid Support/Parallel Operation charges.
-    Returns the value if found, else None.
+    Returns tuple (value, page_number) if found, else (None, None).
     """
     # Based on search, no Grid Support/Parallel Operation charges were found in the JSONL.
-    return None
+    return (None, None)
 
 def find_ht_rebate_33_66():
     """
     Search JSONL for HT/EHV Rebate at 33/66 kV.
-    Returns the value if found, else None.
+    Returns tuple (value, page_number) if found, else (None, None).
     """
     # No specific rebate found.
-    return None
+    return (None, None)
 
 def find_ht_rebate_132():
     """
     Search JSONL for HT/EHV Rebate at 132 kV and above.
-    Returns the value if found, else None.
+    Returns tuple (value, page_number) if found, else (None, None).
     """
     # No specific rebate found.
-    return None
+    return (None, None)
 
 def find_bulk_rebate():
     """
     Search JSONL for Bulk Consumption Rebate.
-    Returns the value if found, else None.
+    Returns tuple (value, page_number) if found, else (None, None).
     """
     # No specific bulk consumption rebate value was found in the correct context.
-    return None
+    return (None, None)
 
 def update_excel():
     print("Starting Excel update...")
@@ -712,150 +740,185 @@ def update_excel():
             ws.cell(row=row_idx, column=state_col_idx, value="Tripura")
             
         # Update InSTS Loss
-        if actual_insts_loss_val:
-            clean_val = actual_insts_loss_val.replace(" ", "")
+        loss_val, loss_page = actual_insts_loss_val
+        if loss_val:
+            clean_val = loss_val.replace(" ", "")
             if "%" not in clean_val and re.match(r"^\d+\.?\d*$", clean_val):
                 clean_val += "%"
-            ws.cell(row=row_idx, column=insts_loss_col_idx, value=clean_val)
+            formatted_val = format_with_page(clean_val, loss_page)
+            ws.cell(row=row_idx, column=insts_loss_col_idx, value=formatted_val)
         else:
             ws.cell(row=row_idx, column=insts_loss_col_idx, value="NA")
             
         # Update InSTS Charges
-        if actual_insts_charges is not None:
-            ws.cell(row=row_idx, column=insts_charges_col_idx, value=actual_insts_charges)
-            print(f"Updated row {row_idx} (InSTS Charges) with {actual_insts_charges}")
+        insts_charge_val, insts_charge_page = actual_insts_charges
+        if insts_charge_val is not None:
+            formatted_val = format_with_page(insts_charge_val, insts_charge_page)
+            ws.cell(row=row_idx, column=insts_charges_col_idx, value=formatted_val)
+            print(f"Updated row {row_idx} (InSTS Charges) with {formatted_val}")
         else:
             ws.cell(row=row_idx, column=insts_charges_col_idx, value="NA")
             print(f"Updated row {row_idx} (InSTS Charges) with NA")
             
         # Update Wheeling Losses
         for v, col_idx in wheeling_loss_col_indices.items():
-            val = actual_wheeling_losses.get(v)
-            if val:
-                clean_val = val.replace(" ", "")
+            wl_result = actual_wheeling_losses.get(v, (None, None))
+            wl_val, wl_page = wl_result if isinstance(wl_result, tuple) else (wl_result, None)
+            if wl_val:
+                clean_val = wl_val.replace(" ", "")
                 if "%" not in clean_val and re.match(r"^\d+\.?\d*$", clean_val):
                     clean_val += "%"
-                ws.cell(row=row_idx, column=col_idx, value=clean_val)
-                print(f"Updated row {row_idx} (WL {v}) with {clean_val}")
+                formatted_val = format_with_page(clean_val, wl_page)
+                ws.cell(row=row_idx, column=col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (WL {v}) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=col_idx, value="NA")
                 print(f"Updated row {row_idx} (WL {v}) with NA")
         
         # Update Wheeling Charges
         for v, col_idx in wheeling_charges_col_indices.items():
-            val = actual_wheeling_charges.get(v)
-            if val is not None:
-                ws.cell(row=row_idx, column=col_idx, value=val)
-                print(f"Updated row {row_idx} (WC {v}) with {val}")
+            wc_result = actual_wheeling_charges.get(v, (None, None))
+            wc_val, wc_page = wc_result if isinstance(wc_result, tuple) else (wc_result, None)
+            if wc_val is not None:
+                formatted_val = format_with_page(wc_val, wc_page)
+                ws.cell(row=row_idx, column=col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (WC {v}) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=col_idx, value="NA")
                 print(f"Updated row {row_idx} (WC {v}) with NA")
         
         # Update CSS Values
         for v, col_idx in css_col_indices.items():
-            val = actual_css_values.get(v)
-            if val is not None:
-                ws.cell(row=row_idx, column=col_idx, value=val)
-                print(f"Updated row {row_idx} (CSS {v}) with {val}")
+            css_result = actual_css_values.get(v, (None, None))
+            css_val, css_page = css_result if isinstance(css_result, tuple) else (css_result, None)
+            if css_val is not None:
+                formatted_val = format_with_page(css_val, css_page)
+                ws.cell(row=row_idx, column=col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (CSS {v}) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=col_idx, value="NA")
                 print(f"Updated row {row_idx} (CSS {v}) with NA")
             
         # Update Additional Surcharge
         if additional_surcharge_col_idx != -1:
-            if actual_additional_surcharge is not None:
-                ws.cell(row=row_idx, column=additional_surcharge_col_idx, value=actual_additional_surcharge)
-                print(f"Updated row {row_idx} (Addl Surcharge) with {actual_additional_surcharge}")
+            addl_val, addl_page = actual_additional_surcharge
+            if addl_val is not None:
+                formatted_val = format_with_page(addl_val, addl_page)
+                ws.cell(row=row_idx, column=additional_surcharge_col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (Addl Surcharge) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=additional_surcharge_col_idx, value="NA")
                 print(f"Updated row {row_idx} (Addl Surcharge) with NA")
         
         # Update Fixed Charges
         for v, col_idx in fixed_charge_col_indices.items():
-            val = actual_fixed_charges.get(v)
-            if val is not None:
-                ws.cell(row=row_idx, column=col_idx, value=val)
-                print(f"Updated row {row_idx} (Fixed Charge {v}) with {val}")
+            fc_result = actual_fixed_charges.get(v, (None, None))
+            fc_val, fc_page = fc_result if isinstance(fc_result, tuple) else (fc_result, None)
+            if fc_val is not None:
+                formatted_val = format_with_page(fc_val, fc_page)
+                ws.cell(row=row_idx, column=col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (Fixed Charge {v}) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=col_idx, value="NA")
                 print(f"Updated row {row_idx} (Fixed Charge {v}) with NA")
         
         # Update Energy Charges
         for v, col_idx in energy_charge_col_indices.items():
-            val = actual_energy_charges.get(v)
-            if val is not None:
-                ws.cell(row=row_idx, column=col_idx, value=val)
-                print(f"Updated row {row_idx} (Energy Charge {v}) with {val}")
+            ec_result = actual_energy_charges.get(v, (None, None))
+            ec_val, ec_page = ec_result if isinstance(ec_result, tuple) else (ec_result, None)
+            if ec_val is not None:
+                formatted_val = format_with_page(ec_val, ec_page)
+                ws.cell(row=row_idx, column=col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (Energy Charge {v}) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=col_idx, value="NA")
                 print(f"Updated row {row_idx} (Energy Charge {v}) with NA")
             
         # Update Fuel Surcharge
         if fuel_surcharge_col_idx != -1:
-            if actual_fuel_surcharge is not None:
-                ws.cell(row=row_idx, column=fuel_surcharge_col_idx, value=actual_fuel_surcharge)
-                print(f"Updated row {row_idx} (Fuel Surcharge) with {actual_fuel_surcharge}")
+            fs_val, fs_page = actual_fuel_surcharge
+            if fs_val is not None:
+                formatted_val = format_with_page(fs_val, fs_page)
+                ws.cell(row=row_idx, column=fuel_surcharge_col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (Fuel Surcharge) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=fuel_surcharge_col_idx, value="NA")
                 print(f"Updated row {row_idx} (Fuel Surcharge) with NA")
             
         # Update TOD Charges
         for v, col_idx in tod_charge_col_indices.items():
-            val = actual_tod_charges.get(v)
-            if val is not None:
-                ws.cell(row=row_idx, column=col_idx, value=val)
-                print(f"Updated row {row_idx} (TOD Charge {v}) with {val}")
+            tod_result = actual_tod_charges.get(v, (None, None))
+            tod_val, tod_page = tod_result if isinstance(tod_result, tuple) else (tod_result, None)
+            if tod_val is not None:
+                formatted_val = format_with_page(tod_val, tod_page)
+                ws.cell(row=row_idx, column=col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (TOD Charge {v}) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=col_idx, value="NA")
                 print(f"Updated row {row_idx} (TOD Charge {v}) with NA")
                 
         # Update Power Factor Adjustment Rebate
         if pf_rebate_col_idx != -1:
-            if actual_pf_rebate is not None:
-                ws.cell(row=row_idx, column=pf_rebate_col_idx, value=actual_pf_rebate)
-                print(f"Updated row {row_idx} (PF Rebate) with {actual_pf_rebate}")
+            pf_val, pf_page = actual_pf_rebate
+            if pf_val is not None:
+                formatted_val = format_with_page(pf_val, pf_page)
+                ws.cell(row=row_idx, column=pf_rebate_col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (PF Rebate) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=pf_rebate_col_idx, value="NA")
                 print(f"Updated row {row_idx} (PF Rebate) with NA")
         
         # Update Load Factor Incentive
         if lf_incentive_col_idx != -1:
-            if actual_lf_incentive is not None:
-                ws.cell(row=row_idx, column=lf_incentive_col_idx, value=actual_lf_incentive)
-                print(f"Updated row {row_idx} (LF Incentive) with {actual_lf_incentive}")
+            lf_val, lf_page = actual_lf_incentive
+            if lf_val is not None:
+                formatted_val = format_with_page(lf_val, lf_page)
+                ws.cell(row=row_idx, column=lf_incentive_col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (LF Incentive) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=lf_incentive_col_idx, value="NA")
                 print(f"Updated row {row_idx} (LF Incentive) with NA")
             
         # Update Grid Support Charges
         if grid_support_col_idx != -1:
-            if actual_grid_support is not None:
-                ws.cell(row=row_idx, column=grid_support_col_idx, value=actual_grid_support)
-                print(f"Updated row {row_idx} (Grid Support) with {actual_grid_support}")
+            gs_val, gs_page = actual_grid_support
+            if gs_val is not None:
+                formatted_val = format_with_page(gs_val, gs_page)
+                ws.cell(row=row_idx, column=grid_support_col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (Grid Support) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=grid_support_col_idx, value="NA")
                 print(f"Updated row {row_idx} (Grid Support) with NA")
             
         # Update HT/EHV Rebate at 33/66 kV
         if ht_rebate_33_66_col_idx != -1:
-            if actual_ht_rebate_33_66 is not None:
-                ws.cell(row=row_idx, column=ht_rebate_33_66_col_idx, value=actual_ht_rebate_33_66)
+            ht33_val, ht33_page = actual_ht_rebate_33_66
+            if ht33_val is not None:
+                formatted_val = format_with_page(ht33_val, ht33_page)
+                ws.cell(row=row_idx, column=ht_rebate_33_66_col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (HT Rebate 33/66) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=ht_rebate_33_66_col_idx, value="NA")
                 print(f"Updated row {row_idx} (HT Rebate 33/66) with NA")
 
         # Update HT/EHV Rebate at 132 kV
         if ht_rebate_132_col_idx != -1:
-            if actual_ht_rebate_132 is not None:
-                ws.cell(row=row_idx, column=ht_rebate_132_col_idx, value=actual_ht_rebate_132)
+            ht132_val, ht132_page = actual_ht_rebate_132
+            if ht132_val is not None:
+                formatted_val = format_with_page(ht132_val, ht132_page)
+                ws.cell(row=row_idx, column=ht_rebate_132_col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (HT Rebate 132) with {formatted_val}")
+            else:
                 ws.cell(row=row_idx, column=ht_rebate_132_col_idx, value="NA")
                 print(f"Updated row {row_idx} (HT Rebate 132) with NA")
             
         # Update Bulk Consumption Rebate
         if bulk_rebate_col_idx != -1:
-            if actual_bulk_rebate is not None:
-                ws.cell(row=row_idx, column=bulk_rebate_col_idx, value=actual_bulk_rebate)
-                print(f"Updated row {row_idx} (Bulk Rebate) with {actual_bulk_rebate}")
+            bulk_val, bulk_page = actual_bulk_rebate
+            if bulk_val is not None:
+                formatted_val = format_with_page(bulk_val, bulk_page)
+                ws.cell(row=row_idx, column=bulk_rebate_col_idx, value=formatted_val)
+                print(f"Updated row {row_idx} (Bulk Rebate) with {formatted_val}")
             else:
                 ws.cell(row=row_idx, column=bulk_rebate_col_idx, value="NA")
                 print(f"Updated row {row_idx} (Bulk Rebate) with NA")
